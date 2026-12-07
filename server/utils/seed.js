@@ -78,14 +78,18 @@ const carouselSlides = [
   }
 ];
 
-async function seedDatabase() {
-  const admin = await upsertUser({ name: "Info Systems Admin", email: "admin@infosystems.local", password: "admin123", role: "admin" });
-  const customers = await Promise.all(demoCustomers.map((customer) => upsertUser({ ...customer, password: "customer123", role: "customer" })));
+const isProduction = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+const DEFAULT_ADMIN_EMAIL = "admin@infosystems.local";
+const DEFAULT_ADMIN_PASSWORD = "admin123";
 
+async function seedDatabase() {
+  const admin = await ensureAdmin();
+
+  // Only insert starter products that don't exist yet, so admin edits and stock changes survive restarts.
   for (const product of products) {
     await Product.updateOne(
       { name: product.name },
-      { $set: product, $setOnInsert: { imagePublicId: "" } },
+      { $setOnInsert: { ...product, imagePublicId: "" } },
       { upsert: true }
     );
   }
@@ -98,9 +102,41 @@ async function seedDatabase() {
     );
   }
 
+  // Demo customers, orders and chats use public passwords, so they are for local development only.
+  if (isProduction && process.env.SEED_DEMO_DATA !== "true") return;
+  if (!admin) return;
+
+  const customers = await Promise.all(demoCustomers.map((customer) => upsertUser({ ...customer, password: "customer123", role: "customer" })));
   const seededProducts = await Product.find({ name: { $in: products.map((product) => product.name) } });
   await seedOrders(customers, seededProducts);
   await seedChats(admin, customers);
+}
+
+// Locally the admin is admin@infosystems.local / admin123. In production the password must come from
+// ADMIN_PASSWORD (and optionally ADMIN_EMAIL); an existing admin with a different password is updated to it.
+async function ensureAdmin() {
+  const email = String(process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD || (isProduction ? "" : DEFAULT_ADMIN_PASSWORD);
+
+  if (!password) {
+    console.warn("ADMIN_PASSWORD is not set: skipping admin seeding. Set it in your environment variables.");
+    return User.findOne({ email });
+  }
+  if (isProduction && (password === DEFAULT_ADMIN_PASSWORD || password.length < 10)) {
+    console.warn("ADMIN_PASSWORD is too weak for production (use 10+ characters): skipping admin seeding.");
+    return User.findOne({ email });
+  }
+
+  const existing = await User.findOne({ email });
+  if (!existing) {
+    return User.create({ name: "Info Systems Admin", email, password: await bcrypt.hash(password, 12), role: "admin" });
+  }
+  if (!(await bcrypt.compare(password, existing.password)) || existing.role !== "admin") {
+    existing.password = await bcrypt.hash(password, 12);
+    existing.role = "admin";
+    await existing.save();
+  }
+  return existing;
 }
 
 async function upsertUser({ name, email, password, role }) {

@@ -5,6 +5,7 @@ const express = require("express");
 const mongoose = require("mongoose");
 const cookieParser = require("cookie-parser");
 const cors = require("cors");
+const multer = require("multer");
 const connectDb = require("./config/db");
 const seedDatabase = require("./utils/seed");
 const authRoutes = require("./routes/authRoutes");
@@ -28,10 +29,16 @@ app.use("/uploads", express.static(uploadRoot));
 
 function ensureDbReady() {
   if (!dbReady) {
-    dbReady = connectDb().then(async (mongoUri) => {
-      await seedDatabase();
-      return mongoUri;
-    });
+    dbReady = connectDb()
+      .then(async (mongoUri) => {
+        await seedDatabase();
+        return mongoUri;
+      })
+      .catch((error) => {
+        // Forget the failed attempt so the next request retries instead of failing forever.
+        dbReady = undefined;
+        throw error;
+      });
   }
   return dbReady;
 }
@@ -75,12 +82,26 @@ app.use("/api/admin", adminRoutes);
 app.use("/api/upload", uploadRoutes);
 app.use("/api/chats", chatRoutes);
 app.use("/api/carousel", carouselRoutes);
+app.use("/api", (req, res) => res.status(404).json({ error: "Not found." }));
 
 if (process.env.NODE_ENV === "production") {
   const distPath = path.join(__dirname, "..", "client", "dist");
   app.use(express.static(distPath));
   app.get("/{*splat}", (req, res) => res.sendFile(path.join(distPath, "index.html")));
 }
+
+// eslint-disable-next-line no-unused-vars
+app.use((error, req, res, next) => {
+  if (error instanceof multer.MulterError) {
+    const message = error.code === "LIMIT_FILE_SIZE" ? "Use an image under 2 MB." : error.message;
+    return res.status(400).json({ error: message });
+  }
+  if (error.message === "Only image files are allowed.") return res.status(400).json({ error: error.message });
+  if (error.name === "CastError") return res.status(404).json({ error: "Not found." });
+  if (error.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid request body." });
+  console.error(error);
+  res.status(500).json({ error: "Something went wrong. Please try again." });
+});
 
 if (require.main === module) {
   ensureDbReady()
